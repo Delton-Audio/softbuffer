@@ -3,8 +3,8 @@ use crate::backend_interface::*;
 use crate::error::InitError;
 use crate::{util, Rect, SoftBufferError};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
-use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass, MainThreadMarker, Message};
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+use objc2::{msg_send, sel, ClassType, MainThreadMarker, Message};
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
@@ -18,48 +18,145 @@ use objc2_foundation::{
 use objc2_quartz_core::{kCAGravityTopLeft, CALayer, CATransaction};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawWindowHandle};
 
-use std::ffi::c_void;
+use std::ffi::{c_void, CStr, CString};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::num::NonZeroU32;
 use std::ops::Deref;
 use std::ptr::{self, slice_from_raw_parts_mut, NonNull};
+use std::sync::OnceLock;
 
-define_class!(
-    #[unsafe(super(NSObject))]
-    #[name = "SoftbufferObserver"]
-    #[ivars = SendCALayer]
-    #[derive(Debug)]
-    struct Observer;
+// DELTON FORK DELTA S1, the fork's one change to softbuffer 0.4.8.
+//
+// Upstream declares the observer with `define_class!` under the fixed name "SoftbufferObserver".
+// The Objective-C runtime has one namespace of class names per process, and every binary that
+// links softbuffer statically carries its own copy of it. Two audio plugins in one host are two
+// such binaries: the second one to create a surface found the name taken, and `define_class!`
+// panicked inside the host's call into the plugin, which aborts the host.
+//
+// The class is built here with `ClassBuilder` instead, under a name no other binary image in the
+// process can have. What the observer does is unchanged.
 
-    /// NSKeyValueObserving
-    impl Observer {
-        #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
-        fn observe_value(
-            &self,
-            key_path: Option<&NSString>,
-            _object: Option<&AnyObject>,
-            change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
-            _context: *mut c_void,
-        ) {
-            self.update(key_path, change);
+/// The ivar that holds the observer's layer: a retained `CALayer`, released in `dealloc`.
+// SAFETY: The bytes end in their only nul.
+const LAYER_IVAR: &CStr = unsafe { CStr::from_bytes_with_nul_unchecked(b"softbufferLayer\0") };
+
+/// The observer's class in this binary image: registered once, never disposed.
+fn observer_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+
+    CLASS.get_or_init(|| {
+        // The address of a static of this image: no other loaded image has it.
+        static ANCHOR: u8 = 0;
+        let image = ptr::addr_of!(ANCHOR) as usize;
+        // A name can still be taken, by an image that was unloaded from this address: never
+        // adopt a class someone else registered, count on.
+        let mut builder = (0u32..)
+            .find_map(|n| {
+                let name = CString::new(format!("SoftbufferObserver_{image:x}_{n}")).ok()?;
+                ClassBuilder::new(&name, NSObject::class())
+            })
+            .expect("a free class name");
+        builder.add_ivar::<*mut c_void>(LAYER_IVAR);
+
+        // SAFETY: The signatures match
+        // `-[NSObject observeValueForKeyPath:ofObject:change:context:]` and `-[NSObject dealloc]`.
+        unsafe {
+            builder.add_method(
+                sel!(observeValueForKeyPath:ofObject:change:context:),
+                observe_value as unsafe extern "C-unwind" fn(_, _, _, _, _, _),
+            );
+            builder.add_method(sel!(dealloc), dealloc as unsafe extern "C-unwind" fn(_, _));
         }
+
+        builder.register()
+    })
+}
+
+/// Where `this` keeps its layer.
+///
+/// # Safety
+///
+/// `this` must be an instance of [`observer_class`].
+unsafe fn layer_slot(this: &AnyObject) -> *mut *mut c_void {
+    let ivar = this
+        .class()
+        .instance_variable(LAYER_IVAR)
+        .expect("the observer's layer ivar");
+    // SAFETY: The class declares this ivar as a `*mut c_void` (the caller: `this` is of it).
+    unsafe { ivar.load_ptr::<*mut c_void>(this) }
+}
+
+/// NSKeyValueObserving
+unsafe extern "C-unwind" fn observe_value(
+    this: &AnyObject,
+    _sel: Sel,
+    key_path: *const NSString,
+    _object: *const AnyObject,
+    change: *const NSDictionary<NSKeyValueChangeKey, AnyObject>,
+    _context: *mut c_void,
+) {
+    // SAFETY: The layer is set in `Observer::new` before the observer is registered anywhere,
+    // and released only in `dealloc`. The key path and the change dictionary are the runtime's:
+    // valid objects or nil for the length of this call.
+    unsafe {
+        let layer = (*layer_slot(this) as *const CALayer)
+            .as_ref()
+            .expect("the observer's layer");
+        Observer::update(layer, key_path.as_ref(), change.as_ref());
     }
-);
+}
+
+unsafe extern "C-unwind" fn dealloc(this: *mut AnyObject, _sel: Sel) {
+    // SAFETY: `this` is the observer being deallocated. Its slot holds the reference
+    // `Observer::new` put there, or null. Our superclass is NSObject, whose `dealloc` must run
+    // last.
+    unsafe {
+        if let Some(object) = this.as_ref() {
+            let slot = layer_slot(object);
+            drop(Retained::from_raw(*slot as *mut CALayer));
+            *slot = ptr::null_mut();
+        }
+        let () = msg_send![super(&*this, NSObject::class()), dealloc];
+    }
+}
+
+/// Keeps a layer's scale and bounds equal to its superlayer's (see `CGImpl::new`): an instance
+/// of `observer_class()`.
+#[derive(Debug)]
+struct Observer(Retained<NSObject>);
+
+// SAFETY: As upstream's `Observer`, which was `Send` and `Sync` through its only ivar, a
+// `SendCALayer`: the observer's one piece of state is that layer, written once before the
+// observer is shared and released in `dealloc`; retain and release are thread safe.
+unsafe impl Send for Observer {}
+// SAFETY: Same as above.
+unsafe impl Sync for Observer {}
+
+impl Deref for Observer {
+    type Target = NSObject;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
 impl Observer {
-    fn new(layer: &CALayer) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(SendCALayer(layer.retain()));
-        unsafe { msg_send![super(this), init] }
+    fn new(layer: &CALayer) -> Self {
+        // SAFETY: `new` on an NSObject subclass returns an instance of it.
+        let this: Retained<NSObject> = unsafe { msg_send![observer_class(), new] };
+        // SAFETY: `this` is an instance of the observer's class; the reference is released in
+        // `dealloc`.
+        unsafe {
+            *layer_slot(&this) = Retained::into_raw(layer.retain()) as *mut c_void;
+        }
+        Self(this)
     }
 
     fn update(
-        &self,
+        layer: &CALayer,
         key_path: Option<&NSString>,
         change: Option<&NSDictionary<NSKeyValueChangeKey, AnyObject>>,
     ) {
-        let layer = self.ivars();
-
         let change =
             change.expect("requested a change dictionary in `addObserver`, but none was provided");
         let new = change
@@ -102,7 +199,7 @@ pub struct CGImpl<D, W> {
     ///
     /// Can also be retrieved from `layer.superlayer()`.
     root_layer: SendCALayer,
-    observer: Retained<Observer>,
+    observer: Observer,
     color_space: CFRetained<CGColorSpace>,
     /// The width of the underlying buffer.
     width: usize,
@@ -384,5 +481,91 @@ impl Deref for SendCALayer {
     type Target = CALayer;
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use objc2::rc::autoreleasepool;
+    use objc2_core_foundation::{CGRect, CGSize};
+
+    fn retain_count(layer: &CALayer) -> usize {
+        // SAFETY: `-[NSObject retainCount]` returns an `NSUInteger`.
+        unsafe { msg_send![layer, retainCount] }
+    }
+
+    /// Another binary in the process (a second plugin in one host) has registered a class under
+    /// upstream's name. The observer is still created, under a name of its own, follows its
+    /// superlayer, and releases its layer when it goes.
+    #[test]
+    fn the_observer_does_not_need_upstreams_class_name() {
+        // Stands in for the other binary's copy of softbuffer.
+        let upstream = CString::new("SoftbufferObserver").unwrap();
+        let taken = ClassBuilder::new(&upstream, NSObject::class())
+            .map(ClassBuilder::register)
+            .or_else(|| AnyClass::get(&upstream))
+            .expect("a class under upstream's name");
+
+        let root = CALayer::new();
+        let layer = CALayer::new();
+        root.addSublayer(&layer);
+        let before = retain_count(&layer);
+
+        autoreleasepool(|_| {
+            let observer = Observer::new(&layer);
+            assert_eq!(
+                retain_count(&layer),
+                before + 1,
+                "the observer holds its layer"
+            );
+
+            let object: &AnyObject = &observer;
+            assert!(
+                !ptr::eq(object.class(), taken),
+                "not the other binary's class"
+            );
+            let name = object.class().name().to_str().unwrap().to_owned();
+            assert!(name.starts_with("SoftbufferObserver_"), "{name}");
+            assert!(
+                ptr::eq(object.class(), observer_class()),
+                "one class per binary, however many observers"
+            );
+
+            let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Initial;
+            // SAFETY: Both are removed below, before the observer is deallocated.
+            unsafe {
+                root.addObserver_forKeyPath_options_context(
+                    &observer,
+                    ns_string!("contentsScale"),
+                    options,
+                    ptr::null_mut(),
+                );
+                root.addObserver_forKeyPath_options_context(
+                    &observer,
+                    ns_string!("bounds"),
+                    options,
+                    ptr::null_mut(),
+                );
+            }
+
+            let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 200.0));
+            root.setBounds(bounds);
+            assert_eq!(
+                layer.frame(),
+                bounds,
+                "the layer follows its superlayer's bounds"
+            );
+            root.setContentsScale(2.0);
+            assert_eq!(layer.contentsScale(), 2.0, "and its scale");
+
+            // SAFETY: Registered above.
+            unsafe {
+                root.removeObserver_forKeyPath(&observer, ns_string!("contentsScale"));
+                root.removeObserver_forKeyPath(&observer, ns_string!("bounds"));
+            }
+        });
+
+        assert_eq!(retain_count(&layer), before, "dealloc released the layer");
     }
 }
