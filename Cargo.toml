@@ -66,7 +66,7 @@ wayland-backend = { version = "0.3.0", features = [
 ], optional = true }
 wayland-client = { version = "0.31.0", optional = true }
 wayland-sys = { version = "0.31.0", optional = true }
-x11rb = { version = "0.13.0", features = [
+x11rb = { version = "0.14.0", features = [
     "allow-unsafe-code",
     "shm",
 ], optional = true }
